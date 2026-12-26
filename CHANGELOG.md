@@ -29,6 +29,10 @@ migration is provided: **stores created before this release cannot be read**.
 
 ### Fixed
 
+- A process killed while replacing a file could leave the new content on disk with
+  the old key in the index: neither version could be read any more. Each version
+  now has its own `.dat`, named after its path and its key, and committing the
+  index is what switches from one to the other.
 - `list_files(prefix)` ignored the case of ASCII letters.
 - Contents are flushed to disk before the index refers to them, so a power cut
   cannot leave a truncated file behind a committed row.
@@ -41,7 +45,7 @@ migration is provided: **stores created before this release cannot be read**.
   own, with a truncation check (schema version 4.0).
 - `derive_master_key()` and `generate_salt()`: derive a master key from an
   account password with scrypt, for fully local/offline use.
-- `cleanup_orphaned_files()`: remove `.tmp`/`.bak` leftovers, and optionally
+- `cleanup_orphaned_files()`: remove `.tmp` leftovers, and optionally
   unreferenced `.dat` files.
 - `py.typed`, so the type hints the package already had actually ship.
 

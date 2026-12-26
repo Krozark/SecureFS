@@ -25,6 +25,11 @@ def index_row(db_path, logical_path: str, *columns: str) -> tuple:
         ).fetchone()
 
 
+def dat_file(fs: SecureFSWrapper, logical_path: str) -> Path:
+    """The file holding the content the index refers to."""
+    return fs._dat_path(logical_path, *index_row(fs.db_path, logical_path, "kf_encrypted"))
+
+
 class SecureFSTestCase(unittest.TestCase):
     """Base for tests needing a throwaway SecureFS store.
 

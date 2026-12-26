@@ -14,7 +14,7 @@ import unittest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from securefs import EncryptionError, FileCorruptionError, SecureFSError
-from tests._helpers import ZERO_NONCE, SecureFSTestCase, index_row
+from tests._helpers import ZERO_NONCE, SecureFSTestCase, dat_file, index_row
 
 
 class TestRowTampering(SecureFSTestCase):
@@ -68,7 +68,7 @@ class TestRowTampering(SecureFSTestCase):
 
         columns = ("kf_encrypted", "kf_nonce", "file_hash")
         rows = [index_row(self.db_path, path, *columns) for path in paths]
-        dats = [self.storage_root / self.secure_fs._generate_dat_filename(p) for p in paths]
+        dats = [dat_file(self.secure_fs, p) for p in paths]
         contents = [dat.read_bytes() for dat in dats]
         with sqlite3.connect(self.db_path) as conn:
             for path, row, dat, content in zip(
@@ -94,7 +94,7 @@ class TestRowTampering(SecureFSTestCase):
         self.secure_fs.write("/kept.txt", b"kept")
         self.secure_fs.write("/moved.txt", b"moved")
 
-        dat = self.storage_root / self.secure_fs._generate_dat_filename("/moved.txt")
+        dat = dat_file(self.secure_fs, "/moved.txt")
         dat.rename(self.storage_root / "renamed.dat")
 
         with self.assertRaises(FileNotFoundError):
@@ -112,6 +112,8 @@ class TestPlaintextMarkerDowngrade(SecureFSTestCase):
     check is mandatory whenever AEAD did not authenticate the data.
     """
 
+    PATH = "/config/policy.json"
+
     def _forge(self, forged: bytes) -> None:
         """Replace the single stored file with attacker-chosen content.
 
@@ -123,9 +125,6 @@ class TestPlaintextMarkerDowngrade(SecureFSTestCase):
         encryptor = Cipher(algorithms.AES(chosen_kf), modes.GCM(nonce)).encryptor()
         ciphertext = encryptor.update(forged) + encryptor.finalize() + encryptor.tag
 
-        dat_path = next(self.storage_root.glob("*.dat"))
-        dat_path.write_bytes(nonce + ciphertext)
-
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 "UPDATE files SET kf_encrypted = ?, kf_nonce = ?, file_size = ?",
@@ -133,10 +132,13 @@ class TestPlaintextMarkerDowngrade(SecureFSTestCase):
             )
             conn.commit()
 
+        # The name of the file depends on the master key: grant it to the attacker.
+        dat_file(self.make_fs(), self.PATH).write_bytes(nonce + ciphertext)
+
     def test_forgery_rejected_when_integrity_checks_are_disabled(self):
         """verify_integrity=False must not make content forgery possible."""
         fs = self.make_fs(verify_integrity=False)
-        fs.write("/config/policy.json", b'{"admin": false}')
+        fs.write(self.PATH, b'{"admin": false}')
         fs.close()
 
         self._forge(b'{"admin": true}')
@@ -144,34 +146,34 @@ class TestPlaintextMarkerDowngrade(SecureFSTestCase):
         # An encrypted instance refuses the plaintext marker outright.
         fs = self.make_fs(verify_integrity=False)
         with self.assertRaises(EncryptionError):
-            fs.read("/config/policy.json")
+            fs.read(self.PATH)
         fs.close()
 
     def test_forgery_rejected_when_caller_skips_verification(self):
         """skip_verification=True must not make content forgery possible either."""
         fs = self.make_fs()
-        fs.write("/config/policy.json", b'{"admin": false}')
+        fs.write(self.PATH, b'{"admin": false}')
         fs.close()
 
         self._forge(b'{"admin": true}')
 
         fs = self.make_fs()
         with self.assertRaises(EncryptionError):
-            fs.read("/config/policy.json", skip_verification=True)
+            fs.read(self.PATH, skip_verification=True)
         fs.close()
 
     def test_forgery_in_development_mode_rejected_by_integrity_tag(self):
         """In development mode the plaintext marker is legitimate, so the keyed
         integrity tag is what has to catch the forgery -- even with checks off."""
         fs = self.make_fs(encryption_enabled=False, verify_integrity=False)
-        fs.write("/config/policy.json", b'{"admin": false}')
+        fs.write(self.PATH, b'{"admin": false}')
         fs.close()
 
         self._forge(b'{"admin": true}')
 
         fs = self.make_fs(encryption_enabled=False, verify_integrity=False)
         with self.assertRaises(FileCorruptionError):
-            fs.read("/config/policy.json", skip_verification=True)
+            fs.read(self.PATH, skip_verification=True)
         fs.close()
 
     def test_encrypted_instance_refuses_legacy_plaintext_entries(self):

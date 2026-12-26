@@ -12,7 +12,7 @@ import os
 import secrets
 import sqlite3
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Lock
 from typing import BinaryIO
@@ -33,8 +33,9 @@ class SecureFSWrapper:
     Content is encrypted with AES-256-GCM under a per-file key, itself stored
     wrapped under a subkey of the master key, so recovering any content
     requires the master key. It is encrypted by chunks (see :mod:`securefs.stream`),
-    so a file can be written and read without holding it in memory. Files are named on disk by a keyed HMAC of their
-    logical path, and that name is always re-derived rather than stored.
+    so a file can be written and read without holding it in memory. Each version of
+    a file has its own name on disk, a keyed HMAC of its logical path and file key,
+    and that name is always re-derived rather than stored.
 
     Paths, sizes and timestamps are kept in the clear in the index: only
     content confidentiality is in scope. See the project README for the full
@@ -285,25 +286,29 @@ class SecureFSWrapper:
             ) from e
         return kf
 
-    def _generate_dat_filename(self, logical_path: str) -> str:
+    def _generate_dat_filename(self, logical_path: str, wrapped_key: bytes) -> str:
         """
-        Generate a unique .dat filename keyed by the master key.
+        Generate the .dat filename of one version of a file, keyed by the master key.
 
         Using a keyed HMAC (rather than a plain hash of the path) means the
         storage directory alone does not let an attacker confirm guessed paths
-        by recomputing their filename.
+        by recomputing their filename. The wrapped file key, new at each write,
+        makes the name the one of a single version: a write never touches the
+        file of the version the index refers to.
 
         Args:
             logical_path: Logical file path
+            wrapped_key: The file key as stored in the index
 
         Returns:
             .dat filename
         """
-        path_mac = hmac.new(self._key_path, logical_path.encode(), hashlib.sha256).hexdigest()
+        path_digest = hashlib.sha256(logical_path.encode()).digest()
+        path_mac = hmac.new(self._key_path, path_digest + wrapped_key, hashlib.sha256).hexdigest()
         return f"{path_mac}.dat"
 
-    def _dat_path(self, logical_path: str) -> Path:
-        """Locate the .dat file holding a logical path's content.
+    def _dat_path(self, logical_path: str, wrapped_key: bytes) -> Path:
+        """Locate the .dat file holding the content of one version of a file.
 
         Always derived, never read back from the database: the filename is the
         only thing binding a row to a file on disk, so a row tampered with
@@ -313,11 +318,19 @@ class SecureFSWrapper:
 
         Args:
             logical_path: Logical file path.
+            wrapped_key: The file key as stored in the index.
 
         Returns:
             Path to the .dat file, which may not exist yet.
         """
-        return self.storage_root / self._generate_dat_filename(logical_path)
+        return self.storage_root / self._generate_dat_filename(logical_path, wrapped_key)
+
+    def _indexed_dat_path(self, conn: sqlite3.Connection, logical_path: str) -> Path | None:
+        """Locate the .dat file the index refers to, or None if the path is not indexed."""
+        row = conn.execute(
+            "SELECT kf_encrypted FROM files WHERE logical_path = ?", (logical_path,)
+        ).fetchone()
+        return self._dat_path(logical_path, row[0]) if row else None
 
     def _integrity_hmac(self, logical_path: str) -> hmac.HMAC:
         """
@@ -400,12 +413,10 @@ class SecureFSWrapper:
         """
         Write a file from a readable binary stream, without holding it in memory
 
-        The new content is staged in a temporary file and moved into place, and
-        any previous content is kept aside until the index is committed, so a
-        failed write rolls back to the previous version. A process killed
-        between the move and the commit can still leave the new content on disk
-        with the old key in the index, which reads as corruption; the leftovers
-        are removable with :meth:`cleanup_orphaned_files`.
+        The new content goes to a file of its own, and committing the index is
+        what switches to it: whenever the write fails or the process is killed,
+        the path reads as the previous version or as the new one, whole. What is
+        left behind is removable with :meth:`cleanup_orphaned_files`.
 
         Args:
             logical_path: Logical path (e.g., /secure/data/image.jpg)
@@ -421,15 +432,11 @@ class SecureFSWrapper:
             # Generate file key (KF)
             kf = secrets.token_bytes(32)
 
-            dat_path = self._dat_path(logical_path)
-
             # Encrypt KF with KM
             kf_encrypted, kf_nonce = self._wrap_key(kf, logical_path)
 
-            # Track whether this is an overwrite for proper rollback
-            is_overwrite = dat_path.exists()
+            dat_path = self._dat_path(logical_path, kf_encrypted)
             temp_path = dat_path.with_suffix(".tmp")
-            backup_path = dat_path.with_suffix(".bak")
 
             # Use transaction for atomicity
             with self._get_connection() as conn:
@@ -437,15 +444,10 @@ class SecureFSWrapper:
 
                 committed = False
                 try:
-                    # Write new content to a temp file first.
+                    previous_path = self._indexed_dat_path(conn, logical_path)
+
+                    # A partial write is a .tmp, so a .dat is always whole.
                     file_hash, file_size = self._write_content(temp_path, kf, logical_path, source)
-
-                    # On overwrite, move the existing content aside so we can
-                    # restore it if the database update fails.
-                    if is_overwrite:
-                        dat_path.replace(backup_path)
-
-                    # Atomically move the new content into place.
                     temp_path.replace(dat_path)
 
                     # Update database, preserving created_at on overwrite
@@ -474,9 +476,11 @@ class SecureFSWrapper:
                     conn.commit()
                     committed = True
 
-                    # Write succeeded: drop the backup of the previous content.
-                    if is_overwrite:
-                        backup_path.unlink(missing_ok=True)
+                    # The previous version is dead ciphertext from here on: failing to
+                    # remove it (Windows, while a reader has it open) fails nothing.
+                    if previous_path is not None:
+                        with suppress(OSError):
+                            previous_path.unlink()
 
                     # Update cache if enabled
                     if cached is None:
@@ -485,17 +489,11 @@ class SecureFSWrapper:
                         self._cache_store(logical_path, cached)
 
                 except Exception as e:
-                    # The DB transaction is rolled back by _get_connection. Only
-                    # restore the filesystem if we never durably committed.
+                    # The DB transaction is rolled back by _get_connection, and the
+                    # previous version was not touched.
                     if not committed:
                         temp_path.unlink(missing_ok=True)
-                        if is_overwrite:
-                            # Restore the previous content if it was moved aside.
-                            if backup_path.exists():
-                                backup_path.replace(dat_path)
-                        elif dat_path.exists():
-                            # Brand new file: remove the partial write.
-                            dat_path.unlink()
+                        dat_path.unlink(missing_ok=True)
                     raise SecureFSError(f"Failed to write file {logical_path}: {e}") from e
 
     def _write_content(
@@ -548,7 +546,7 @@ class SecureFSWrapper:
         # this is also what stops a tampered row from downgrading the read.
         kf = self._unwrap_key(kf_encrypted, kf_nonce, logical_path)
 
-        dat_path = self._dat_path(logical_path)
+        dat_path = self._dat_path(logical_path, kf_encrypted)
         try:
             content: BinaryIO = dat_path.open("rb")
         except FileNotFoundError as e:
@@ -688,11 +686,11 @@ class SecureFSWrapper:
                 # that still claims the file exists if the commit then failed
                 # (e.g. "database is locked"), making the entry permanently
                 # unreadable. This order can only leave an orphan .dat file,
-                # which is harmless and is overwritten by the next write to the
-                # same path.
-                cursor.execute("DELETE FROM files WHERE logical_path = ?", (logical_path,))
-                if cursor.rowcount == 0:
+                # which is harmless.
+                dat_path = self._indexed_dat_path(conn, logical_path)
+                if dat_path is None:
                     return False
+                cursor.execute("DELETE FROM files WHERE logical_path = ?", (logical_path,))
                 conn.commit()
 
                 # The file is logically gone from here on: drop it from the cache
@@ -700,7 +698,7 @@ class SecureFSWrapper:
                 # readable in memory.
                 self._cache_discard(logical_path)
 
-                self._dat_path(logical_path).unlink(missing_ok=True)
+                dat_path.unlink(missing_ok=True)
 
                 return True
 
@@ -800,14 +798,12 @@ class SecureFSWrapper:
     def cleanup_orphaned_files(self, include_orphaned_data: bool = False) -> dict[str, int]:
         """Remove leftover files in the storage directory that nothing references.
 
-        A crash or a failed write can leave a ``.tmp`` file (a half-written new
-        version) or a ``.bak`` file (the previous version, moved aside) behind.
-        Neither is ever referenced by the index once the write is over, so both
-        are always safe to remove.
+        An interrupted write can leave a ``.tmp`` file (a half-written new version)
+        behind. The index never refers to it, so it is always safe to remove.
 
-        Orphaned ``.dat`` files -- ones no index entry points to -- are dead
-        ciphertext: the file key needed to decrypt them lived in the row that is
-        now gone, so nobody can ever read them again. They are still only removed
+        Orphaned ``.dat`` files -- ones no index entry points to, left by a write or a
+        delete interrupted around its commit -- are dead ciphertext: the file key
+        needed to decrypt them is in no row, so nobody can ever read them again. They are still only removed
         when ``include_orphaned_data`` is set, so that pointing the wrapper at the
         wrong database cannot quietly delete live data.
 
@@ -816,25 +812,29 @@ class SecureFSWrapper:
 
         Returns:
             How many files were removed per extension, e.g.
-            ``{"tmp": 2, "bak": 1, "dat": 0}``.
+            ``{"tmp": 2, "dat": 0}``.
 
         Raises:
             SecureFSError: If a file could not be removed.
         """
-        removed = {"tmp": 0, "bak": 0, "dat": 0}
+        removed = {"tmp": 0, "dat": 0}
 
-        # Hold the lock so a concurrent write() can't have its in-flight .tmp or
-        # .bak deleted from under it.
+        # Hold the lock so a concurrent write() can't have its in-flight .tmp
+        # deleted from under it.
         with self._lock:
-            referenced = (
-                {self._generate_dat_filename(path) for path in self.list_files()}
-                if include_orphaned_data
-                else set()
-            )
+            referenced = set()
+            if include_orphaned_data:
+                with self._get_connection() as conn:
+                    referenced = {
+                        self._generate_dat_filename(path, wrapped_key)
+                        for path, wrapped_key in conn.execute(
+                            "SELECT logical_path, kf_encrypted FROM files"
+                        )
+                    }
 
             try:
-                # Test the name before stat()ing: in the common call only .tmp and
-                # .bak can match, so the whole store need not be stat'ed while the
+                # Test the name before stat()ing: in the common call only .tmp can
+                # match, so the whole store need not be stat'ed while the
                 # lock is held.
                 with os.scandir(self.storage_root) as entries:
                     for entry in entries:

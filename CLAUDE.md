@@ -108,10 +108,12 @@ examples/           # Usage examples
   `stream.py` encrypts the contents by 64 KiB chunks (nonce = chunk index, the key being
   used for one version of one file; the "last chunk" flag is authenticated, against
   truncation). `write()`/`read()` go through the same path as `write_stream()`/`open_read()`.
-- **Storage**: Each file stored as `<hmac-sha256-of-path>.dat` containing the sealed
+- **Storage**: Each version of a file stored as `<hmac-sha256-of-path-and-wrapped-key>.dat` containing the sealed
   chunks (`ciphertext || tag` each). The filename is keyed by a master-key subkey and derived on
   every access via `_dat_path()`. It is deliberately not persisted: a stored copy would be
-  a second, independently tamperable mapping from a row to a file on disk.
+  a second, independently tamperable mapping from a row to a file on disk. A write never
+  touches the file of the current version: committing the row is the one switch, so a kill at
+  any moment leaves the previous version or the new one, whole.
 - **Database**: SQLite with WAL mode for concurrency. Tables: `files` (metadata), `system_metadata`.
 - **Thread safety**: All mutating operations protected by `threading.Lock`. This buys
   correctness, not throughput -- and that is deliberate. Measured on a 4-core box:
@@ -128,7 +130,7 @@ examples/           # Usage examples
   serves content that is unprotected on disk; migrating legacy plaintext is explicit.
   Because nothing AEAD-authenticates those entries, their keyed integrity tag is always
   verified, even when `verify_integrity`/`skip_verification` would skip it.
-- **Housekeeping**: `cleanup_orphaned_files()` removes `.tmp`/`.bak` leftovers from
+- **Housekeeping**: `cleanup_orphaned_files()` removes the `.tmp` leftovers from
   interrupted writes; unreferenced `.dat` files (dead ciphertext, their key gone with the
   row) only under `include_orphaned_data=True`.
 - **Cross-platform**: Designed to run on Windows, Linux, and macOS. Uses `pathlib` and

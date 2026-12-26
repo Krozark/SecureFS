@@ -195,12 +195,13 @@ Ce qui n'est **pas** couvert :
 
 ## Entretien du stockage
 
-Un arrêt brutal en pleine écriture peut laisser des fichiers `.tmp` ou `.bak`
-derrière lui. `cleanup_orphaned_files()` les supprime :
+Un arrêt brutal en pleine écriture peut laisser des fichiers `.tmp` derrière lui,
+mais jamais un fichier illisible : le chemin se lit dans son ancienne version ou dans
+la nouvelle, entière. `cleanup_orphaned_files()` les supprime :
 
 ```python
 fs.cleanup_orphaned_files()
-# {'tmp': 2, 'bak': 1, 'dat': 0}
+# {'tmp': 2, 'dat': 0}
 
 # Supprime aussi les .dat qu'aucune entrée ne référence (du chiffré mort :
 # la clé qui permettait de les lire a disparu avec leur ligne en base).
