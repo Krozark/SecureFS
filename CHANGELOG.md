@@ -26,6 +26,9 @@ migration is provided: **stores created before this release cannot be read**.
 
 ### Added
 
+- `write_stream()` and `open_read()`: write and read a file without holding it
+  in memory. Content is now stored as 64 KiB chunks, each authenticated on its
+  own, with a truncation check (schema version 4.0).
 - `derive_master_key()` and `generate_salt()`: derive a master key from an
   account password with scrypt, for fully local/offline use.
 - `cleanup_orphaned_files()`: remove `.tmp`/`.bak` leftovers, and optionally

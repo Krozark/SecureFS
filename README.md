@@ -52,6 +52,20 @@ print(content)  # b"content"
 fs.close()
 ```
 
+## Gros fichiers
+
+`write_stream()` chiffre depuis n'importe quel flux binaire, et `open_read()`
+rend un flux positionnable, sans jamais charger le fichier en mémoire (le
+contenu est chiffré par blocs de 64 Kio, chacun authentifié avant d'être rendu) :
+
+```python
+with open("musique.wav", "rb") as source:
+    fs.write_stream("/musique.wav", source)
+
+with fs.open_read("/musique.wav") as stream, wave.open(stream, "rb") as wav:
+    wav.readframes(4096)
+```
+
 ## Dériver la clé depuis un mot de passe utilisateur
 
 Plutôt qu'une clé aléatoire à conserver quelque part, la clé maîtresse peut

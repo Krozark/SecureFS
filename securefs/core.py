@@ -7,6 +7,7 @@ transparent encrypted file storage.
 
 import hashlib
 import hmac
+import io
 import os
 import secrets
 import sqlite3
@@ -14,6 +15,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
+from typing import BinaryIO
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -21,6 +23,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .exceptions import EncryptionError, FileCorruptionError, SecureFSError
+from .stream import TAG_LEN, ChunkReader, read_chunks, seal_chunks
 from .utils import validate_master_key
 
 
@@ -29,7 +32,8 @@ class SecureFSWrapper:
 
     Content is encrypted with AES-256-GCM under a per-file key, itself stored
     wrapped under a subkey of the master key, so recovering any content
-    requires the master key. Files are named on disk by a keyed HMAC of their
+    requires the master key. It is encrypted by chunks (see :mod:`securefs.stream`),
+    so a file can be written and read without holding it in memory. Files are named on disk by a keyed HMAC of their
     logical path, and that name is always re-derived rather than stored.
 
     Paths, sizes and timestamps are kept in the clear in the index: only
@@ -37,9 +41,9 @@ class SecureFSWrapper:
     threat model.
     """
 
-    # AES-GCM parameters. A nonce of all zeros marks data stored unencrypted.
+    # AES-GCM parameters. A file key wrapped with a nonce of all zeros marks a
+    # record stored unencrypted.
     _NONCE_LEN = 12
-    _TAG_LEN = 16
     _ZERO_NONCE = b"\x00" * _NONCE_LEN
 
     # HKDF "info" labels used to derive independent, single-purpose subkeys from
@@ -211,7 +215,7 @@ class SecureFSWrapper:
             # Store version info
             cursor.execute("""
                 INSERT OR IGNORE INTO system_metadata (key, value)
-                VALUES ('schema_version', '3.0')
+                VALUES ('schema_version', '4.0')
             """)
 
             conn.commit()
@@ -263,12 +267,11 @@ class SecureFSWrapper:
         nonce: bytes,
         *,
         description: str,
-        on_invalid_tag: type[SecureFSError] = EncryptionError,
     ) -> bytes:
         """Decrypt data sealed by :meth:`_seal`.
 
         An all-zero nonce marks a value that was stored unencrypted, so nothing
-        authenticated it. That marker comes from the database and the .dat file,
+        authenticated it. That marker comes from the database,
         which an attacker may be able to write without knowing the master key:
         they could mark a record as plaintext and supply a key of their own.
         Running with encryption on, such a record is therefore refused rather
@@ -282,7 +285,6 @@ class SecureFSWrapper:
             sealed: Ciphertext followed by the GCM tag, or plaintext.
             nonce: Nonce used to seal, all zeros if stored in the clear.
             description: What is being opened, used in error messages.
-            on_invalid_tag: Exception raised when the GCM tag doesn't verify.
 
         Returns:
             The plaintext.
@@ -290,7 +292,6 @@ class SecureFSWrapper:
         Raises:
             EncryptionError: If encryption is enabled and the record is marked
                 as unencrypted, or if decryption fails.
-            on_invalid_tag: If the GCM tag doesn't verify.
         """
         if not self._is_encrypted_nonce(nonce):
             if self.encryption_enabled:
@@ -303,13 +304,11 @@ class SecureFSWrapper:
             return sealed
 
         try:
-            decryptor = Cipher(
-                algorithms.AES(key), modes.GCM(nonce, sealed[-self._TAG_LEN :])
-            ).decryptor()
-            result: bytes = decryptor.update(sealed[: -self._TAG_LEN]) + decryptor.finalize()
+            decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce, sealed[-TAG_LEN:])).decryptor()
+            result: bytes = decryptor.update(sealed[:-TAG_LEN]) + decryptor.finalize()
             return result
         except InvalidTag as e:
-            raise on_invalid_tag(
+            raise EncryptionError(
                 f"Failed to authenticate {description}: wrong key or tampering"
             ) from e
         except Exception as e:
@@ -349,36 +348,28 @@ class SecureFSWrapper:
         """
         return self.storage_root / self._generate_dat_filename(logical_path)
 
-    def _compute_integrity_tag(self, content: bytes) -> str:
+    def _integrity_hmac(self) -> "hmac.HMAC":
         """
-        Compute a keyed integrity tag (HMAC-SHA256) of the content.
+        Start a keyed integrity tag (HMAC-SHA256) of a content.
 
         A keyed MAC is used instead of a bare SHA-256 so the metadata database
         does not leak a verifiable fingerprint of the plaintext: without the
         master key, an attacker cannot confirm guessed contents or correlate
         identical files across paths.
-
-        Args:
-            content: Content to authenticate
-
-        Returns:
-            Hexadecimal HMAC-SHA256 string
         """
-        return hmac.new(self._key_integrity, content, hashlib.sha256).hexdigest()
+        return hmac.new(self._key_integrity, digestmod=hashlib.sha256)
 
-    def _verify_file_integrity(self, content: bytes, expected_tag: str) -> bool:
+    def _verify_integrity(self, content: BinaryIO, expected_tag: str, logical_path: str) -> None:
+        """Check the keyed integrity tag of ``content``, read from its current position.
+
+        Raises:
+            FileCorruptionError: If the tags differ.
         """
-        Verify file integrity by comparing keyed integrity tags
-
-        Args:
-            content: File content
-            expected_tag: Expected integrity tag from database
-
-        Returns:
-            True if tags match, False otherwise
-        """
-        actual_tag = self._compute_integrity_tag(content)
-        return hmac.compare_digest(actual_tag, expected_tag)
+        tag = self._integrity_hmac()
+        for chunk in read_chunks(content):
+            tag.update(chunk)
+        if not hmac.compare_digest(tag.hexdigest(), expected_tag):
+            raise FileCorruptionError(f"Integrity check failed for {logical_path}: hash mismatch")
 
     def _cache_get(self, logical_path: str) -> bytes | None:
         """Return cached content for a path (marking it as recently used), or None.
@@ -421,6 +412,21 @@ class SecureFSWrapper:
         """
         Write a file, creating it or replacing its content
 
+        See :meth:`write_stream`; the content is also put in the cache.
+
+        Args:
+            logical_path: Logical path (e.g., /secure/data/image.jpg)
+            plaintext_bytes: Plaintext content to encrypt
+
+        Raises:
+            SecureFSError: If the write fails
+        """
+        self._write(logical_path, io.BytesIO(plaintext_bytes), cached=plaintext_bytes)
+
+    def write_stream(self, logical_path: str, source: BinaryIO) -> None:
+        """
+        Write a file from a readable binary stream, without holding it in memory
+
         The new content is staged in a temporary file and moved into place, and
         any previous content is kept aside until the index is committed, so a
         failed write rolls back to the previous version. A process killed
@@ -430,22 +436,19 @@ class SecureFSWrapper:
 
         Args:
             logical_path: Logical path (e.g., /secure/data/image.jpg)
-            plaintext_bytes: Plaintext content to encrypt
+            source: Plaintext content to encrypt, read up to its end
 
         Raises:
             SecureFSError: If the write fails
         """
+        self._write(logical_path, source, cached=None)
+
+    def _write(self, logical_path: str, source: BinaryIO, cached: bytes | None) -> None:
         with self._lock:
             # Generate file key (KF)
             kf = secrets.token_bytes(32)
 
-            # Encrypt content with KF
-            content_encrypted, content_nonce = self._seal(kf, plaintext_bytes)
-
             dat_path = self._dat_path(logical_path)
-
-            # Compute keyed integrity tag (HMAC) of the plaintext
-            content_hash = self._compute_integrity_tag(plaintext_bytes)
 
             # Encrypt KF with KM
             kf_encrypted, kf_nonce = self._seal(self._key_wrap, kf)
@@ -462,9 +465,7 @@ class SecureFSWrapper:
                 committed = False
                 try:
                     # Write new content to a temp file first.
-                    with temp_path.open("wb") as f:
-                        f.write(content_nonce)
-                        f.write(content_encrypted)
+                    file_hash, file_size = self._write_content(temp_path, kf, source)
 
                     # On overwrite, move the existing content aside so we can
                     # restore it if the database update fails.
@@ -492,8 +493,8 @@ class SecureFSWrapper:
                             logical_path,
                             kf_encrypted,
                             kf_nonce,
-                            content_hash,
-                            len(plaintext_bytes),
+                            file_hash,
+                            file_size,
                         ),
                     )
 
@@ -505,7 +506,10 @@ class SecureFSWrapper:
                         backup_path.unlink(missing_ok=True)
 
                     # Update cache if enabled
-                    self._cache_store(logical_path, plaintext_bytes)
+                    if cached is None:
+                        self._cache_discard(logical_path)
+                    else:
+                        self._cache_store(logical_path, cached)
 
                 except Exception as e:
                     # The DB transaction is rolled back by _get_connection. Only
@@ -520,6 +524,108 @@ class SecureFSWrapper:
                             # Brand new file: remove the partial write.
                             dat_path.unlink()
                     raise SecureFSError(f"Failed to write file {logical_path}: {e}") from e
+
+    def _write_content(self, path: Path, key: bytes, source: BinaryIO) -> tuple[str, int]:
+        """Store ``source`` in ``path``, encrypted under ``key`` unless encryption is disabled.
+
+        Returns:
+            The integrity tag and the size of the plaintext.
+        """
+        tag = self._integrity_hmac()
+        size = 0
+
+        def plaintext_chunks():
+            nonlocal size
+            for chunk in read_chunks(source):
+                tag.update(chunk)
+                size += len(chunk)
+                yield chunk
+
+        chunks = plaintext_chunks()
+        with path.open("wb") as f:
+            f.writelines(seal_chunks(key, chunks) if self.encryption_enabled else chunks)
+
+        return tag.hexdigest(), size
+
+    def _open_content(self, logical_path: str) -> tuple[BinaryIO, str, bool]:
+        """Open the content of a file. Caller must hold ``self._lock``.
+
+        Returns:
+            A seekable stream of the plaintext, the expected integrity tag, and
+            whether the record is encrypted (its chunks then authenticate it).
+        """
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT kf_encrypted, kf_nonce, file_hash FROM files WHERE logical_path = ?",
+                (logical_path,),
+            ).fetchone()
+
+        if row is None:
+            raise FileNotFoundError(f"File not found: {logical_path}")
+
+        kf_encrypted, kf_nonce, expected_hash = row
+
+        # Unwrap the file key. _open refuses a record marked as unencrypted
+        # when running with encryption on, so this is also what stops a
+        # tampered row from downgrading the read.
+        kf = self._open(
+            self._key_wrap,
+            kf_encrypted,
+            kf_nonce,
+            description=f"file key for {logical_path}",
+        )
+
+        dat_path = self._dat_path(logical_path)
+        try:
+            content: BinaryIO = dat_path.open("rb")
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"Missing .dat file: {dat_path.name}") from e
+
+        encrypted = self._is_encrypted_nonce(kf_nonce)
+        if encrypted:
+            try:
+                content = io.BufferedReader(ChunkReader(content, kf, f"entry {logical_path}"))
+            except Exception:
+                content.close()
+                raise
+
+        return content, expected_hash, encrypted
+
+    def open_read(self, logical_path: str) -> BinaryIO:
+        """
+        Open a file for reading, without loading it in memory
+
+        The stream is seekable, bypasses the cache, and must be closed. Each chunk
+        is authenticated before being returned; the integrity tag of the whole
+        content is only checked here for an unencrypted record, which nothing else
+        authenticates (:meth:`read` checks it in both cases).
+
+        Args:
+            logical_path: Logical file path
+
+        Returns:
+            A binary stream of the plaintext
+
+        Raises:
+            FileNotFoundError: If the path is not in the index, or its .dat
+                file is missing
+            FileCorruptionError: If the content fails to authenticate (also
+                raised by the reads)
+            EncryptionError: If the file key cannot be unwrapped, or if the record
+                is marked as stored in the clear while encryption is enabled
+        """
+        with self._lock:
+            content, expected_hash, encrypted = self._open_content(logical_path)
+
+        if not encrypted:
+            try:
+                self._verify_integrity(content, expected_hash, logical_path)
+                content.seek(0)
+            except Exception:
+                content.close()
+                raise
+
+        return content
 
     def read(
         self,
@@ -556,59 +662,13 @@ class SecureFSWrapper:
                 if cached is not None:
                     return cached
 
-            with self._get_connection() as conn:
-                cursor = conn.cursor()
-
-                cursor.execute(
-                    """
-                    SELECT kf_encrypted, kf_nonce, file_hash
-                    FROM files
-                    WHERE logical_path = ?
-                """,
-                    (logical_path,),
-                )
-
-                row = cursor.fetchone()
-
-                if row is None:
-                    raise FileNotFoundError(f"File not found: {logical_path}")
-
-                kf_encrypted, kf_nonce, expected_hash = row
-
-            # Unwrap the file key. _open refuses a record marked as unencrypted
-            # when running with encryption on, so this is also what stops a
-            # tampered row from downgrading the read.
-            kf = self._open(
-                self._key_wrap,
-                kf_encrypted,
-                kf_nonce,
-                description=f"file key for {logical_path}",
-            )
-
-            dat_path = self._dat_path(logical_path)
-            try:
-                with dat_path.open("rb") as f:
-                    content_nonce = f.read(self._NONCE_LEN)
-                    content_encrypted = f.read()
-            except FileNotFoundError as e:
-                raise FileNotFoundError(f"Missing .dat file: {dat_path.name}") from e
-
-            plaintext_bytes = self._open(
-                kf,
-                content_encrypted,
-                content_nonce,
-                description=f"entry {logical_path}",
-                on_invalid_tag=FileCorruptionError,
-            )
+            content, expected_hash, _ = self._open_content(logical_path)
+            with content:
+                plaintext_bytes = content.read()
 
             verification_requested = self.verify_integrity and not skip_verification
-
-            if (
-                self._integrity_check_mandatory or verification_requested
-            ) and not self._verify_file_integrity(plaintext_bytes, expected_hash):
-                raise FileCorruptionError(
-                    f"Integrity check failed for {logical_path}: hash mismatch"
-                )
+            if self._integrity_check_mandatory or verification_requested:
+                self._verify_integrity(io.BytesIO(plaintext_bytes), expected_hash, logical_path)
 
             # Update cache if enabled (never cache on an explicit bypass read)
             if not bypass_cache:

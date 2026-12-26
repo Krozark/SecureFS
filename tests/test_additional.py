@@ -295,7 +295,7 @@ class TestDatabaseIntegrity(SecureFSTestCase):
             cursor.execute("SELECT value FROM system_metadata WHERE key = 'schema_version'")
             row = cursor.fetchone()
             self.assertIsNotNone(row)
-            self.assertEqual(row[0], "3.0")
+            self.assertEqual(row[0], "4.0")
 
     def test_wal_mode_enabled(self):
         """Database should use WAL journal mode for better concurrency."""
