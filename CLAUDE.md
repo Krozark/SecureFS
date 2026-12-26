@@ -102,8 +102,9 @@ examples/           # Usage examples
   is never used directly: `_derive_subkey()` derives three independent HKDF subkeys
   (`_key_wrap`, `_key_path`, `_key_integrity`) so one use can't affect another, and the
   master key itself is not retained past `__init__`.
-- **Sealing**: `_seal()`/`_open()` wrap the file keys (`_open()` is where an unencrypted
-  record is refused when `encryption_enabled=True`, so the rule holds for every caller);
+- **Sealing**: `_wrap_key()`/`_unwrap_key()` wrap the file keys, bound to their logical path
+  (`_unwrap_key()` is where an unencrypted record is refused when `encryption_enabled=True`,
+  so the rule holds for every caller);
   `stream.py` encrypts the contents by 64 KiB chunks (nonce = chunk index, the key being
   used for one version of one file; the "last chunk" flag is authenticated, against
   truncation). `write()`/`read()` go through the same path as `write_stream()`/`open_read()`.

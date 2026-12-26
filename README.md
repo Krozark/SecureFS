@@ -185,9 +185,9 @@ Ce qui n'est **pas** couvert :
 - Les **chemins logiques** (ex. `/documents/secret.txt`), leur taille et leurs
   dates sont stockés en clair dans la base de métadonnées — choix assumé, la
   confidentialité ne porte que sur le contenu, pas sur l'arborescence.
-- Deux fichiers au contenu identique produisent le même tag d'intégrité : un
-  observateur de la base peut détecter cette égalité, sans pour autant
-  deviner le contenu.
+- **Retour à une ancienne version** : qui peut écrire dans le stockage peut
+  remettre une ancienne copie complète d'un fichier (ligne et `.dat`), ou en
+  supprimer un. Un contenu modifié, ou déplacé vers un autre chemin, est refusé.
 - Il n'y a pas de rotation de clé maîtresse : en changer revient à repartir
   d'un stockage vide.
 - En mode "mot de passe" (`derive_master_key`), la sécurité repose

@@ -57,8 +57,33 @@ class TestRowTampering(SecureFSTestCase):
             conn.commit()
 
         # Must never silently return the private file's content under the public path.
-        with self.assertRaises(FileCorruptionError):
+        with self.assertRaises(EncryptionError):
             self.secure_fs.read("/public/report.txt", bypass_cache=True)
+
+    def test_swapping_two_whole_files_is_detected(self):
+        """Moving both the row material and the .dat file of a path to another one."""
+        paths = ("/a.txt", "/b.txt")
+        for path in paths:
+            self.secure_fs.write(path, path.encode())
+
+        columns = ("kf_encrypted", "kf_nonce", "file_hash")
+        rows = [index_row(self.db_path, path, *columns) for path in paths]
+        dats = [self.storage_root / self.secure_fs._generate_dat_filename(p) for p in paths]
+        contents = [dat.read_bytes() for dat in dats]
+        with sqlite3.connect(self.db_path) as conn:
+            for path, row, dat, content in zip(
+                paths, rows[::-1], dats, contents[::-1], strict=True
+            ):
+                conn.execute(
+                    "UPDATE files SET kf_encrypted = ?, kf_nonce = ?, file_hash = ?"
+                    " WHERE logical_path = ?",
+                    (*row, path),
+                )
+                dat.write_bytes(content)
+
+        for path in paths:
+            with self.assertRaises(EncryptionError):
+                self.secure_fs.read(path)
 
     def test_read_locates_content_by_path_alone(self):
         """Renaming a .dat file breaks that path, and only that path.

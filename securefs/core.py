@@ -19,11 +19,11 @@ from typing import BinaryIO
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .exceptions import EncryptionError, FileCorruptionError, SecureFSError
-from .stream import TAG_LEN, ChunkReader, read_chunks, seal_chunks
+from .stream import ChunkReader, read_chunks, seal_chunks
 from .utils import validate_master_key
 
 
@@ -233,86 +233,57 @@ class SecureFSWrapper:
         # A nonce of all zeros indicates plaintext storage
         return nonce != self._ZERO_NONCE
 
-    def _seal(self, key: bytes, data: bytes) -> tuple[bytes, bytes]:
-        """Encrypt data with AES-256-GCM under ``key``.
+    def _wrap_key(self, kf: bytes, logical_path: str) -> tuple[bytes, bytes]:
+        """Encrypt a file key under the master key's wrapping subkey.
 
-        When encryption is disabled the data is returned untouched, paired with
-        the all-zero nonce that marks it as stored in the clear.
-
-        Args:
-            key: 32-byte AES key.
-            data: Plaintext to encrypt.
+        The logical path is authenticated with it, so a key only opens under the
+        path it was made for. When encryption is disabled the key is returned
+        untouched, paired with the all-zero nonce that marks the record as
+        stored in the clear.
 
         Returns:
-            Tuple (ciphertext followed by the GCM tag, nonce).
-
-        Raises:
-            EncryptionError: If encryption fails.
+            Tuple (wrapped key, nonce).
         """
         if not self.encryption_enabled:
-            return data, self._ZERO_NONCE
+            return kf, self._ZERO_NONCE
 
-        try:
-            nonce = secrets.token_bytes(self._NONCE_LEN)
-            encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
-            ciphertext = encryptor.update(data) + encryptor.finalize()
-            return ciphertext + encryptor.tag, nonce
-        except Exception as e:
-            raise EncryptionError(f"Failed to encrypt: {e}") from e
+        nonce = secrets.token_bytes(self._NONCE_LEN)
+        return AESGCM(self._key_wrap).encrypt(nonce, kf, logical_path.encode()), nonce
 
-    def _open(
-        self,
-        key: bytes,
-        sealed: bytes,
-        nonce: bytes,
-        *,
-        description: str,
-    ) -> bytes:
-        """Decrypt data sealed by :meth:`_seal`.
+    def _unwrap_key(self, wrapped: bytes, nonce: bytes, logical_path: str) -> bytes:
+        """Decrypt a file key wrapped by :meth:`_wrap_key`.
 
-        An all-zero nonce marks a value that was stored unencrypted, so nothing
-        authenticated it. That marker comes from the database,
-        which an attacker may be able to write without knowing the master key:
-        they could mark a record as plaintext and supply a key of their own.
-        Running with encryption on, such a record is therefore refused rather
-        than trusted -- it is either that forgery attempt, or development-mode
-        data whose content is sitting in the clear on disk and would be a lie to
-        call protected. Auto-detection remains only in development mode, where
-        unencrypted records are expected.
-
-        Args:
-            key: 32-byte AES key.
-            sealed: Ciphertext followed by the GCM tag, or plaintext.
-            nonce: Nonce used to seal, all zeros if stored in the clear.
-            description: What is being opened, used in error messages.
-
-        Returns:
-            The plaintext.
+        An all-zero nonce marks a record that was stored unencrypted, so nothing
+        authenticated it. That marker comes from the database, which an attacker
+        may be able to write without knowing the master key: they could mark a
+        record as plaintext and supply content of their own. Running with
+        encryption on, such a record is therefore refused rather than trusted --
+        it is either that forgery attempt, or development-mode data whose content
+        is sitting in the clear on disk and would be a lie to call protected.
+        Auto-detection remains only in development mode, where unencrypted
+        records are expected.
 
         Raises:
-            EncryptionError: If encryption is enabled and the record is marked
-                as unencrypted, or if decryption fails.
+            EncryptionError: If the key does not authenticate, or if encryption
+                is enabled and the record is marked as unencrypted.
         """
         if not self._is_encrypted_nonce(nonce):
             if self.encryption_enabled:
                 raise EncryptionError(
-                    f"Refusing to read unencrypted {description} while encryption is "
+                    f"Refusing to read unencrypted {logical_path} while encryption is "
                     "enabled: it is not protected on disk. Re-open with "
                     "encryption_enabled=False to read it, then write it back to an "
                     "encrypted store."
                 )
-            return sealed
+            return wrapped
 
         try:
-            decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce, sealed[-TAG_LEN:])).decryptor()
-            result: bytes = decryptor.update(sealed[:-TAG_LEN]) + decryptor.finalize()
-            return result
-        except InvalidTag as e:
+            kf: bytes = AESGCM(self._key_wrap).decrypt(nonce, wrapped, logical_path.encode())
+        except (InvalidTag, ValueError) as e:  # ValueError: malformed nonce or key
             raise EncryptionError(
-                f"Failed to authenticate {description}: wrong key or tampering"
+                f"Failed to authenticate the file key of {logical_path}: wrong key or tampering"
             ) from e
-        except Exception as e:
-            raise EncryptionError(f"Failed to decrypt {description}: {e}") from e
+        return kf
 
     def _generate_dat_filename(self, logical_path: str) -> str:
         """
@@ -348,16 +319,18 @@ class SecureFSWrapper:
         """
         return self.storage_root / self._generate_dat_filename(logical_path)
 
-    def _integrity_hmac(self) -> "hmac.HMAC":
+    def _integrity_hmac(self, logical_path: str) -> hmac.HMAC:
         """
-        Start a keyed integrity tag (HMAC-SHA256) of a content.
+        Start the keyed integrity tag (HMAC-SHA256) of the content of a path.
 
         A keyed MAC is used instead of a bare SHA-256 so the metadata database
         does not leak a verifiable fingerprint of the plaintext: without the
-        master key, an attacker cannot confirm guessed contents or correlate
-        identical files across paths.
+        master key, an attacker cannot confirm guessed contents. The path is
+        part of it (hashed, so its end is unambiguous): identical files have
+        different tags, and a tag is not valid for another path.
         """
-        return hmac.new(self._key_integrity, digestmod=hashlib.sha256)
+        path_digest = hashlib.sha256(logical_path.encode()).digest()
+        return hmac.new(self._key_integrity, path_digest, hashlib.sha256)
 
     def _verify_integrity(self, content: BinaryIO, expected_tag: str, logical_path: str) -> None:
         """Check the keyed integrity tag of ``content``, read from its current position.
@@ -365,7 +338,7 @@ class SecureFSWrapper:
         Raises:
             FileCorruptionError: If the tags differ.
         """
-        tag = self._integrity_hmac()
+        tag = self._integrity_hmac(logical_path)
         for chunk in read_chunks(content):
             tag.update(chunk)
         if not hmac.compare_digest(tag.hexdigest(), expected_tag):
@@ -451,7 +424,7 @@ class SecureFSWrapper:
             dat_path = self._dat_path(logical_path)
 
             # Encrypt KF with KM
-            kf_encrypted, kf_nonce = self._seal(self._key_wrap, kf)
+            kf_encrypted, kf_nonce = self._wrap_key(kf, logical_path)
 
             # Track whether this is an overwrite for proper rollback
             is_overwrite = dat_path.exists()
@@ -465,7 +438,7 @@ class SecureFSWrapper:
                 committed = False
                 try:
                     # Write new content to a temp file first.
-                    file_hash, file_size = self._write_content(temp_path, kf, source)
+                    file_hash, file_size = self._write_content(temp_path, kf, logical_path, source)
 
                     # On overwrite, move the existing content aside so we can
                     # restore it if the database update fails.
@@ -525,13 +498,15 @@ class SecureFSWrapper:
                             dat_path.unlink()
                     raise SecureFSError(f"Failed to write file {logical_path}: {e}") from e
 
-    def _write_content(self, path: Path, key: bytes, source: BinaryIO) -> tuple[str, int]:
+    def _write_content(
+        self, path: Path, key: bytes, logical_path: str, source: BinaryIO
+    ) -> tuple[str, int]:
         """Store ``source`` in ``path``, encrypted under ``key`` unless encryption is disabled.
 
         Returns:
             The integrity tag and the size of the plaintext.
         """
-        tag = self._integrity_hmac()
+        tag = self._integrity_hmac(logical_path)
         size = 0
 
         def plaintext_chunks():
@@ -544,6 +519,10 @@ class SecureFSWrapper:
         chunks = plaintext_chunks()
         with path.open("wb") as f:
             f.writelines(seal_chunks(key, chunks) if self.encryption_enabled else chunks)
+            # On disk before the index refers to it: a power cut must not leave a
+            # committed row pointing at a truncated file.
+            f.flush()
+            os.fsync(f.fileno())
 
         return tag.hexdigest(), size
 
@@ -565,15 +544,9 @@ class SecureFSWrapper:
 
         kf_encrypted, kf_nonce, expected_hash = row
 
-        # Unwrap the file key. _open refuses a record marked as unencrypted
-        # when running with encryption on, so this is also what stops a
-        # tampered row from downgrading the read.
-        kf = self._open(
-            self._key_wrap,
-            kf_encrypted,
-            kf_nonce,
-            description=f"file key for {logical_path}",
-        )
+        # Refuses a record marked as unencrypted when running with encryption on:
+        # this is also what stops a tampered row from downgrading the read.
+        kf = self._unwrap_key(kf_encrypted, kf_nonce, logical_path)
 
         dat_path = self._dat_path(logical_path)
         try:
@@ -747,19 +720,15 @@ class SecureFSWrapper:
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
-            if prefix:
-                # Escape LIKE wildcards so prefix is matched literally
-                escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                cursor.execute(
-                    """
-                    SELECT logical_path FROM files
-                    WHERE logical_path LIKE ? ESCAPE '\\'
-                    ORDER BY logical_path
-                """,
-                    (f"{escaped}%",),
-                )
-            else:
-                cursor.execute("SELECT logical_path FROM files ORDER BY logical_path")
+            # Not LIKE, which ignores the case and has wildcards
+            cursor.execute(
+                """
+                SELECT logical_path FROM files
+                WHERE substr(logical_path, 1, length(?1)) = ?1
+                ORDER BY logical_path
+            """,
+                (prefix,),
+            )
 
             return [row[0] for row in cursor.fetchall()]
 
@@ -813,9 +782,11 @@ class SecureFSWrapper:
 
         for path in self.list_files():
             try:
-                # Read with verification, bypassing the cache so the on-disk
-                # content is actually re-read and checked (not a stale cache hit).
-                self.read(path, skip_verification=False, bypass_cache=True)
+                # From the disk (not a stale cache hit), without loading the file.
+                with self._lock:
+                    content, expected_hash, _ = self._open_content(path)
+                with content:
+                    self._verify_integrity(content, expected_hash, path)
                 results[path] = True
             except (SecureFSError, OSError):
                 # A failed tag, a missing or unreadable .dat, a refused

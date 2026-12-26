@@ -9,6 +9,9 @@ migration is provided: **stores created before this release cannot be read**.
 
 ### Security
 
+- Bind each wrapped file key, and the integrity tag, to the logical path. The
+  contents of two files could be swapped (row and `.dat`) without being
+  detected, and identical files had the same tag.
 - Refuse to serve unencrypted records when `encryption_enabled=True`. Files
   written in development mode sit in the clear on disk; serving them from an
   encrypted instance presented unprotected content as protected.
@@ -23,6 +26,13 @@ migration is provided: **stores created before this release cannot be read**.
   directly across AES-GCM and HMAC.
 - Commit the metadata removal before unlinking in `delete()`. The previous
   order could destroy content while leaving a row claiming it existed.
+
+### Fixed
+
+- `list_files(prefix)` ignored the case of ASCII letters.
+- Contents are flushed to disk before the index refers to them, so a power cut
+  cannot leave a truncated file behind a committed row.
+- `verify_all_files()` no longer loads each file in memory.
 
 ### Added
 

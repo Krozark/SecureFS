@@ -401,6 +401,11 @@ class TestListFilesEdgeCases(SecureFSTestCase):
         super().setUp()
         self.fs = self.make_fs()
 
+    def test_prefix_is_case_sensitive(self):
+        self.fs.write("/Docs/a", b"")
+        self.fs.write("/docs/b", b"")
+        self.assertEqual(self.fs.list_files("/docs"), ["/docs/b"])
+
     def test_prefix_with_no_matches(self):
         """list_files with a non-matching prefix should return empty list."""
         self.fs.write("/docs/file.txt", b"data")
