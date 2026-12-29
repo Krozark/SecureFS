@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "securefs"
-version = "1.0.0"
+dynamic = ["version"]  # securefs/__version__.py
 description = "A transparent, secure file storage system with encryption"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -79,6 +79,9 @@ packages = ["securefs"]
 
 [tool.setuptools.package-data]
 securefs = ["py.typed"]
+
+[tool.setuptools.dynamic]
+version = {attr = "securefs.__version__.__version__"}
 
 # ============================================================================
 # Ruff - Linter et Formatter tout-en-un
