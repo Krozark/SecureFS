@@ -85,6 +85,7 @@ securefs/           # Main package
   __init__.py       # Public API exports
   __version__.py    # Version metadata
   core.py           # SecureFSWrapper - main class
+  stream.py         # chunked AES-GCM, seekable reader
   exceptions.py     # SecureFSError, FileCorruptionError, EncryptionError
   utils.py          # generate_master_key, derive_master_key, generate_salt,
                     # format_size, validate_master_key
@@ -101,13 +102,18 @@ examples/           # Usage examples
   is never used directly: `_derive_subkey()` derives three independent HKDF subkeys
   (`_key_wrap`, `_key_path`, `_key_integrity`) so one use can't affect another, and the
   master key itself is not retained past `__init__`.
-- **Sealing**: one `_seal()`/`_open()` pair does all AES-GCM work; `_open()` is also where
-  an unencrypted record is refused when `encryption_enabled=True`, so the rule holds for
-  every caller rather than at one call site.
-- **Storage**: Each file stored as `<hmac-sha256-of-path>.dat` containing
-  `nonce || ciphertext || tag`. The filename is keyed by a master-key subkey and derived on
+- **Sealing**: `_wrap_key()`/`_unwrap_key()` wrap the file keys, bound to their logical path
+  (`_unwrap_key()` is where an unencrypted record is refused when `encryption_enabled=True`,
+  so the rule holds for every caller);
+  `stream.py` encrypts the contents by 64 KiB chunks (nonce = chunk index, the key being
+  used for one version of one file; the "last chunk" flag is authenticated, against
+  truncation). `write()`/`read()` go through the same path as `write_stream()`/`open_read()`.
+- **Storage**: Each version of a file stored as `<hmac-sha256-of-path-and-wrapped-key>.dat` containing the sealed
+  chunks (`ciphertext || tag` each). The filename is keyed by a master-key subkey and derived on
   every access via `_dat_path()`. It is deliberately not persisted: a stored copy would be
-  a second, independently tamperable mapping from a row to a file on disk.
+  a second, independently tamperable mapping from a row to a file on disk. A write never
+  touches the file of the current version: committing the row is the one switch, so a kill at
+  any moment leaves the previous version or the new one, whole.
 - **Database**: SQLite with WAL mode for concurrency. Tables: `files` (metadata), `system_metadata`.
 - **Thread safety**: All mutating operations protected by `threading.Lock`. This buys
   correctness, not throughput -- and that is deliberate. Measured on a 4-core box:
@@ -119,12 +125,12 @@ examples/           # Usage examples
   reusing a per-thread SQLite connection instead of opening one per operation, worth ~3x
   on reads (0.45 ms -> 0.15 ms). Deliberately not done: per-operation connections keep
   every call fully isolated, which is worth more here than the speed.
-- **Plaintext mode**: Marked by an all-zero nonce, and only honored when
+- **Plaintext mode**: Marked by an all-zero file-key nonce, and only honored when
   `encryption_enabled=False`. An encrypted instance refuses such entries, so it never
   serves content that is unprotected on disk; migrating legacy plaintext is explicit.
   Because nothing AEAD-authenticates those entries, their keyed integrity tag is always
   verified, even when `verify_integrity`/`skip_verification` would skip it.
-- **Housekeeping**: `cleanup_orphaned_files()` removes `.tmp`/`.bak` leftovers from
+- **Housekeeping**: `cleanup_orphaned_files()` removes the `.tmp` leftovers from
   interrupted writes; unreferenced `.dat` files (dead ciphertext, their key gone with the
   row) only under `include_orphaned_data=True`.
 - **Cross-platform**: Designed to run on Windows, Linux, and macOS. Uses `pathlib` and

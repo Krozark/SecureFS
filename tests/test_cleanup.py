@@ -10,18 +10,15 @@ class TestCleanupOrphanedFiles(SecureFSTestCase):
         super().setUp()
         self.secure_fs = self.make_fs()
 
-    def test_removes_tmp_and_bak_leftovers(self):
+    def test_removes_tmp_leftovers(self):
         """Files left behind by an interrupted write must be removed."""
         self.secure_fs.write("/kept.txt", b"content")
         (self.storage_root / "abc123.tmp").write_bytes(b"half-written")
-        (self.storage_root / "abc123.bak").write_bytes(b"previous version")
 
         removed = self.secure_fs.cleanup_orphaned_files()
 
         self.assertEqual(removed["tmp"], 1)
-        self.assertEqual(removed["bak"], 1)
         self.assertEqual(list(self.storage_root.glob("*.tmp")), [])
-        self.assertEqual(list(self.storage_root.glob("*.bak")), [])
 
     def test_keeps_live_data_files(self):
         """Cleanup must never touch a .dat file a live entry points to."""
@@ -52,7 +49,7 @@ class TestCleanupOrphanedFiles(SecureFSTestCase):
         """Cleaning a store with nothing to remove reports zero removals."""
         self.assertEqual(
             self.secure_fs.cleanup_orphaned_files(include_orphaned_data=True),
-            {"tmp": 0, "bak": 0, "dat": 0},
+            {"tmp": 0, "dat": 0},
         )
 
 

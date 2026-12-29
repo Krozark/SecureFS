@@ -374,8 +374,8 @@ class TestSecureFSWrapperBasic(SecureFSTestCase):
         info = self.secure_fs.get_info("/nonexistent.txt")
         self.assertIsNone(info)
 
-    def test_get_info_hash_consistency(self):
-        """Test that file hash is consistent for same content"""
+    def test_get_info_hash_depends_on_path_and_content(self):
+        """Same path and content: same tag. Identical files must not be recognizable."""
         content = b"Test content"
         path1 = "/file1.txt"
         path2 = "/file2.txt"
@@ -386,7 +386,10 @@ class TestSecureFSWrapperBasic(SecureFSTestCase):
         info1 = self.secure_fs.get_info(path1)
         info2 = self.secure_fs.get_info(path2)
 
-        self.assertEqual(info1["hash"], info2["hash"])
+        self.assertNotEqual(info1["hash"], info2["hash"])
+
+        self.secure_fs.write(path1, content)
+        self.assertEqual(self.secure_fs.get_info(path1)["hash"], info1["hash"])
 
     # ========================
     # Statistics Tests

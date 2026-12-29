@@ -52,6 +52,20 @@ print(content)  # b"content"
 fs.close()
 ```
 
+## Gros fichiers
+
+`write_stream()` chiffre depuis n'importe quel flux binaire, et `open_read()`
+rend un flux positionnable, sans jamais charger le fichier en mémoire (le
+contenu est chiffré par blocs de 64 Kio, chacun authentifié avant d'être rendu) :
+
+```python
+with open("musique.wav", "rb") as source:
+    fs.write_stream("/musique.wav", source)
+
+with fs.open_read("/musique.wav") as stream, wave.open(stream, "rb") as wav:
+    wav.readframes(4096)
+```
+
 ## Dériver la clé depuis un mot de passe utilisateur
 
 Plutôt qu'une clé aléatoire à conserver quelque part, la clé maîtresse peut
@@ -171,9 +185,9 @@ Ce qui n'est **pas** couvert :
 - Les **chemins logiques** (ex. `/documents/secret.txt`), leur taille et leurs
   dates sont stockés en clair dans la base de métadonnées — choix assumé, la
   confidentialité ne porte que sur le contenu, pas sur l'arborescence.
-- Deux fichiers au contenu identique produisent le même tag d'intégrité : un
-  observateur de la base peut détecter cette égalité, sans pour autant
-  deviner le contenu.
+- **Retour à une ancienne version** : qui peut écrire dans le stockage peut
+  remettre une ancienne copie complète d'un fichier (ligne et `.dat`), ou en
+  supprimer un. Un contenu modifié, ou déplacé vers un autre chemin, est refusé.
 - Il n'y a pas de rotation de clé maîtresse : en changer revient à repartir
   d'un stockage vide.
 - En mode "mot de passe" (`derive_master_key`), la sécurité repose
@@ -181,12 +195,13 @@ Ce qui n'est **pas** couvert :
 
 ## Entretien du stockage
 
-Un arrêt brutal en pleine écriture peut laisser des fichiers `.tmp` ou `.bak`
-derrière lui. `cleanup_orphaned_files()` les supprime :
+Un arrêt brutal en pleine écriture peut laisser des fichiers `.tmp` derrière lui,
+mais jamais un fichier illisible : le chemin se lit dans son ancienne version ou dans
+la nouvelle, entière. `cleanup_orphaned_files()` les supprime :
 
 ```python
 fs.cleanup_orphaned_files()
-# {'tmp': 2, 'bak': 1, 'dat': 0}
+# {'tmp': 2, 'dat': 0}
 
 # Supprime aussi les .dat qu'aucune entrée ne référence (du chiffré mort :
 # la clé qui permettait de les lire a disparu avec leur ligne en base).

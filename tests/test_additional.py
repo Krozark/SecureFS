@@ -295,7 +295,7 @@ class TestDatabaseIntegrity(SecureFSTestCase):
             cursor.execute("SELECT value FROM system_metadata WHERE key = 'schema_version'")
             row = cursor.fetchone()
             self.assertIsNotNone(row)
-            self.assertEqual(row[0], "3.0")
+            self.assertEqual(row[0], "4.0")
 
     def test_wal_mode_enabled(self):
         """Database should use WAL journal mode for better concurrency."""
@@ -400,6 +400,11 @@ class TestListFilesEdgeCases(SecureFSTestCase):
     def setUp(self):
         super().setUp()
         self.fs = self.make_fs()
+
+    def test_prefix_is_case_sensitive(self):
+        self.fs.write("/Docs/a", b"")
+        self.fs.write("/docs/b", b"")
+        self.assertEqual(self.fs.list_files("/docs"), ["/docs/b"])
 
     def test_prefix_with_no_matches(self):
         """list_files with a non-matching prefix should return empty list."""

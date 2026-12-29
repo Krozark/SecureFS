@@ -88,8 +88,7 @@ class TestSecureFSWrapperNoEncryption(SecureFSTestCase):
             data = bytearray(f.read())
 
         # Modify content
-        if len(data) > 20:
-            data[20] ^= 0xFF
+        data[0] ^= 0xFF
 
         with dat_files[0].open("wb") as f:
             f.write(data)
