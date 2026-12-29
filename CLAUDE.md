@@ -83,7 +83,7 @@ ruff check --fix . && ruff format . && mypy securefs/ && pytest
 ```
 securefs/           # Main package
   __init__.py       # Public API exports
-  __version__.py    # Version metadata
+  __version__.py    # Version metadata; the one place of the version (pyproject.toml reads it)
   core.py           # SecureFSWrapper - main class
   stream.py         # chunked AES-GCM, seekable reader
   exceptions.py     # SecureFSError, FileCorruptionError, EncryptionError
